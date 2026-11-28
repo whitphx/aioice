@@ -419,6 +419,9 @@ class Connection:
                            will be generated.
     :param local_password: An optional local password, otherwise a random one
                            will be generated.
+    :param on_local_candidate: An optional callback, called with each local
+                               candidate as soon as it is gathered, so that it
+                               can be trickled to the remote party.
     """
 
     def __init__(
@@ -437,6 +440,7 @@ class Connection:
         transport_policy: TransportPolicy = TransportPolicy.ALL,
         local_username: str | None = None,
         local_password: str | None = None,
+        on_local_candidate: Callable[[Candidate], None] | None = None,
     ) -> None:
         self.ice_controlling = ice_controlling
 
@@ -485,6 +489,7 @@ class Connection:
         self._local_username = local_username
         self._nominated: dict[int, CandidatePair] = {}
         self._nominating: set[int] = set()
+        self._on_local_candidate = on_local_candidate
         self._protocols: list[StunProtocol] = []
         self._remote_candidates: list[Candidate] = []
         self._remote_candidates_end = False
@@ -606,7 +611,11 @@ class Connection:
         """
         Gather local candidates.
 
-        You **must** call this coroutine before calling :meth:`connect`.
+        :meth:`connect` can only be called once this coroutine has started
+        running, but it does not need to have completed: each candidate is
+        paired as soon as it is gathered, after being passed to the
+        `on_local_candidate` callback. An exception raised by the callback
+        stops gathering and is raised by this coroutine.
         """
         if not self._local_candidates_start:
             self._local_candidates_start = True
@@ -623,13 +632,28 @@ class Connection:
                     "No candidates gathered with the relay transport policy, "
                     "as there is no TURN server"
                 )
-            coros = [
-                self.get_component_candidates(component=component, addresses=addresses)
+            tasks = [
+                asyncio.create_task(
+                    self.get_component_candidates(
+                        component=component, addresses=addresses
+                    )
+                )
                 for component in self._components
             ]
-            for candidates in await asyncio.gather(*coros):
-                self._local_candidates += candidates
-            self._local_candidates_end = True
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                # Gathering also ends if it fails or is cancelled, which must not
+                # leave connect() waiting for more local candidates.
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                self._local_candidates_end = True
+
+                # The check list may have been waiting only for our own
+                # candidates (RFC 8838 section 8).
+                if self._early_checks_done:
+                    self._check_list_maybe_fail()
 
     def get_default_candidate(self, component: int) -> Candidate | None:
         """
@@ -664,10 +688,11 @@ class Connection:
 
         This coroutine returns if a candidate pair was successfuly nominated
         and raises an exception otherwise. Failure is only reported once
-        end-of-candidates has been signalled with :meth:`add_remote_candidate`,
-        so until then this coroutine keeps waiting for more remote candidates.
+        end-of-candidates has been signalled with :meth:`add_remote_candidate`
+        and :meth:`gather_candidates` has completed, so until then this
+        coroutine keeps waiting for more candidates.
         """
-        if not self._local_candidates_end:
+        if not self._local_candidates_start:
             raise ConnectionError("Local candidates gathering was not performed")
 
         if self.remote_username is None or self.remote_password is None:
@@ -854,6 +879,27 @@ class Connection:
 
     # private
 
+    def _add_local_candidate(
+        self, candidate: Candidate, protocol: StunProtocol | None
+    ) -> None:
+        """
+        Add a gathered local candidate, and the protocol of its own socket if any.
+        """
+        # Register the protocol first, so close() releases it even if the
+        # callback raises.
+        if protocol is not None:
+            self._protocols.append(protocol)
+        if self._closing:
+            return
+
+        self._local_candidates.append(candidate)
+        if self._on_local_candidate is not None:
+            self._on_local_candidate(candidate)
+
+        # Pair the candidate only once it has been announced (RFC 8838 section 10).
+        if protocol is not None:
+            self._pair_local_candidate(protocol)
+
     def _add_remote_candidate(
         self, remote_candidate: Candidate, network_host: str
     ) -> None:
@@ -919,6 +965,16 @@ class Connection:
         else:
             request.attributes["ICE-CONTROLLED"] = self._tie_breaker
         return request
+
+    def _candidates_expected(self) -> bool:
+        """
+        Whether more local or remote candidates may still be added.
+        """
+        return (
+            not self._local_candidates_end
+            or not self._remote_candidates_end
+            or self._remote_candidates_resolving > 0
+        )
 
     def check_complete(self, pair: CandidatePair) -> None:
         pair.task = None
@@ -1033,8 +1089,8 @@ class Connection:
         """
         Mark the check list as failed if no further progress can be made.
         """
-        # More remote candidates may still be trickled (RFC 8838 section 8).
-        if self._remote_candidates_expected():
+        # More candidates may still be gathered or trickled (RFC 8838 section 8).
+        if self._candidates_expected():
             return
 
         for p in self._check_list:
@@ -1077,8 +1133,8 @@ class Connection:
                 self.check_start_task(pair)
                 return True
 
-        # Keep going if more remote candidates are expected.
-        return self._remote_candidates_expected()
+        # Keep going if more candidates are expected.
+        return self._candidates_expected()
 
     async def check_start(self, pair: CandidatePair) -> None:
         """
@@ -1189,8 +1245,7 @@ class Connection:
 
     async def get_component_candidates(
         self, component: int, addresses: list[str], timeout: int = 5
-    ) -> list[Candidate]:
-        candidates = []
+    ) -> None:
         loop = asyncio.get_running_loop()
 
         # Gather host candidates.
@@ -1222,8 +1277,7 @@ class Connection:
                 port=candidate_address[1],
                 type="host",
             )
-            candidates.append(protocol.local_candidate)
-        self._protocols += host_protocols
+            self._add_local_candidate(protocol.local_candidate, protocol)
 
         tasks: list[asyncio.Task[tuple[Candidate, StunProtocol | None]]] = []
 
@@ -1256,36 +1310,63 @@ class Connection:
                 )
             )
 
-        # Run tasks in parallel and handle exceptions.
-        if len(tasks):
-            done, pending = await asyncio.wait(tasks, timeout=timeout)
-            for task in done:
-                if task.exception() is None:
-                    candidate, relay_protocol = task.result()
-                    candidates.append(candidate)
-                    if relay_protocol is not None:
-                        self._protocols.append(relay_protocol)
+        # Run tasks in parallel, adding each candidate as soon as it is
+        # obtained, and ignore failures.
+        deadline = loop.time() + timeout
+        pending = set(tasks)
+        try:
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending,
+                    timeout=deadline - loop.time(),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    break
+                for task in done:
+                    if task.exception() is None:
+                        candidate, relay_protocol = task.result()
+                        self._add_local_candidate(candidate, relay_protocol)
+        finally:
             for task in pending:
                 task.cancel()
 
-        return candidates
+    def _pair_candidates(
+        self, protocol: StunProtocol, remote_candidate: Candidate
+    ) -> None:
+        """
+        Pair a local candidate with a remote candidate, if they can be paired.
+        """
+        # Relaying to an mDNS candidate would reveal its address to the TURN
+        # server (draft-ietf-mmusic-mdns-ice-candidates section 3.3.2).
+        if (
+            mdns.is_mdns_hostname(remote_candidate.host)
+            and protocol.local_candidate.type == "relay"
+        ):
+            return
+
+        if protocol.local_candidate.can_pair_with(
+            remote_candidate
+        ) and not self._find_pair(protocol, remote_candidate):
+            pair = CandidatePair(protocol, remote_candidate)
+            self._check_list.append(pair)
+
+    def _pair_local_candidate(self, protocol: StunProtocol) -> None:
+        """
+        Pair a new local candidate with the remote candidates it can pair with.
+        """
+        # Only the new candidate is paired, so the pairs removed once a pair is
+        # nominated are not formed again (RFC 8445 section 8.1.2).
+        for remote_candidate in self._remote_candidates:
+            self._pair_candidates(protocol, remote_candidate)
+        self.sort_check_list()
 
     def _pair_remote_candidate(self, remote_candidate: Candidate) -> None:
         """
         Pair a remote candidate with the local candidates it can pair with.
         """
-        is_mdns = mdns.is_mdns_hostname(remote_candidate.host)
         for protocol in self._protocols:
-            # Relaying to an mDNS candidate would reveal its address to the TURN
-            # server (draft-ietf-mmusic-mdns-ice-candidates section 3.3.2).
-            if is_mdns and protocol.local_candidate.type == "relay":
-                continue
-
-            if protocol.local_candidate.can_pair_with(
-                remote_candidate
-            ) and not self._find_pair(protocol, remote_candidate):
-                pair = CandidatePair(protocol, remote_candidate)
-                self._check_list.append(pair)
+            self._pair_candidates(protocol, remote_candidate)
 
     def _prune_components(self) -> None:
         """
@@ -1343,12 +1424,6 @@ class Connection:
             if pair.protocol is protocol:
                 self._queue.put_nowait(None)
                 return
-
-    def _remote_candidates_expected(self) -> bool:
-        """
-        Whether more remote candidates may still be added.
-        """
-        return not self._remote_candidates_end or self._remote_candidates_resolving > 0
 
     def pair_data_received(
         self, protocol: StunProtocol, addr: tuple[str, int], size: int

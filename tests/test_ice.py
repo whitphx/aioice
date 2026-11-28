@@ -54,6 +54,47 @@ async def delay(coro: Callable[[], Coroutine[None, None, None]]) -> None:
 
 
 @contextlib.contextmanager
+def hold_relayed_candidates() -> Iterator[tuple[asyncio.Event, asyncio.Event]]:
+    """
+    Hold every TURN allocation until the second event is set. The first event
+    is set when an allocation starts.
+    """
+    allocating = asyncio.Event()
+    proceed = asyncio.Event()
+    real_relayed_candidate = ice.relayed_candidate
+
+    async def relayed_candidate(**kwargs: Any) -> tuple[Candidate, ice.StunProtocol]:
+        allocating.set()
+        await proceed.wait()
+        return await real_relayed_candidate(**kwargs)
+
+    with mock.patch.object(ice, "relayed_candidate", relayed_candidate):
+        yield allocating, proceed
+
+
+@contextlib.contextmanager
+def hold_server_reflexive_candidates() -> Iterator[tuple[asyncio.Event, asyncio.Event]]:
+    """
+    Hold every STUN query until the second event is set, then fail it. The
+    first event is set when a query starts.
+    """
+    querying = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def server_reflexive_candidate(
+        protocol: ice.StunProtocol, stun_server: tuple[str, int]
+    ) -> tuple[Candidate, None]:
+        querying.set()
+        await proceed.wait()
+        raise stun.TransactionTimeout()
+
+    with mock.patch.object(
+        ice, "server_reflexive_candidate", server_reflexive_candidate
+    ):
+        yield querying, proceed
+
+
+@contextlib.contextmanager
 def spy_send_stun() -> Iterator[mock.Mock]:
     """
     Record the STUN messages sent by all protocols, while still sending them.
@@ -1360,6 +1401,7 @@ class IceConnectionTest(unittest.TestCase):
         If local candidates gathering yielded no candidates, connect fails.
         """
         conn = ice.Connection(ice_controlling=True)
+        conn._local_candidates_start = True
         conn._local_candidates_end = True
         await conn.add_remote_candidate(
             Candidate.from_sdp(
@@ -1643,6 +1685,197 @@ class IceConnectionTest(unittest.TestCase):
             await connect_task
         self.assertEqual(str(cm.exception), "ICE negotiation failed")
         await conn.close()
+
+    @asynctest
+    async def test_connect_trickle_fails_after_gathering(self) -> None:
+        # lower STUN retries
+        stun.RETRY_MAX = 1
+
+        with hold_server_reflexive_candidates() as (querying, proceed):
+            conn = ice.Connection(ice_controlling=True, stun_server=("1.2.3.4", 3478))
+            gather_task = asyncio.create_task(conn.gather_candidates())
+            await querying.wait()
+            conn.remote_username = "foo"
+            conn.remote_password = "bar"
+
+            connect_task = await self.start_trickle_with_failed_pairs(conn)
+
+            # Our own candidates are still being gathered, so ICE has not failed.
+            await conn.add_remote_candidate(None)
+            await asyncio.sleep(0.1)
+            self.assertFalse(connect_task.done())
+
+            # ICE fails once gathering completes.
+            proceed.set()
+            await gather_task
+            with self.assertRaises(ConnectionError) as cm:
+                await connect_task
+            self.assertEqual(str(cm.exception), "ICE negotiation failed")
+            await conn.close()
+
+    @asynctest
+    async def test_connect_trickle_fails_after_gathering_cancelled(self) -> None:
+        # lower STUN retries
+        stun.RETRY_MAX = 1
+
+        with hold_server_reflexive_candidates() as (querying, proceed):
+            conn = ice.Connection(ice_controlling=True, stun_server=("1.2.3.4", 3478))
+            gather_task = asyncio.create_task(conn.gather_candidates())
+            await querying.wait()
+            conn.remote_username = "foo"
+            conn.remote_password = "bar"
+
+            connect_task = await self.start_trickle_with_failed_pairs(conn)
+            await conn.add_remote_candidate(None)
+
+            # Cancelling gathering ends it, so ICE fails.
+            gather_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await gather_task
+            with self.assertRaises(ConnectionError) as cm:
+                await connect_task
+            self.assertEqual(str(cm.exception), "ICE negotiation failed")
+            await conn.close()
+
+    @asynctest
+    async def test_connect_trickle_late_candidate_after_nomination(self) -> None:
+        async with run_turn_server(users={"foo": "bar"}) as turn_server:
+            with hold_relayed_candidates() as (allocating, proceed):
+                conn_a = ice.Connection(
+                    ice_controlling=True,
+                    turn_server=turn_server.udp_address,
+                    turn_username="foo",
+                    turn_password="bar",
+                    use_ipv6=False,
+                )
+                conn_b = ice.Connection(ice_controlling=False, use_ipv6=False)
+                await conn_b.gather_candidates()
+                for candidate in conn_b.local_candidates:
+                    await conn_a.add_remote_candidate(candidate)
+
+                # An unreachable candidate with the lowest priority, whose pairs
+                # are still unchecked when a pair is nominated.
+                await conn_a.add_remote_candidate(
+                    Candidate.from_sdp(
+                        "6815297761 1 udp 1 1.2.3.4 31102 typ host generation 0"
+                    )
+                )
+                await conn_a.add_remote_candidate(None)
+                conn_a.remote_username = conn_b.local_username
+                conn_a.remote_password = conn_b.local_password
+                conn_b.remote_username = conn_a.local_username
+                conn_b.remote_password = conn_a.local_password
+
+                gather_task = asyncio.create_task(conn_a.gather_candidates())
+                await allocating.wait()
+                for candidate in conn_a.local_candidates:
+                    await conn_b.add_remote_candidate(candidate)
+                await conn_b.add_remote_candidate(None)
+                await asyncio.gather(conn_a.connect(), conn_b.connect())
+                pairs = conn_a._check_list[:]
+                self.assertFalse(any(p.remote_addr[0] == "1.2.3.4" for p in pairs))
+
+                # The relayed candidate gathered afterwards does not bring back the
+                # pairs removed on nomination.
+                proceed.set()
+                await gather_task
+                self.assertEqual(
+                    [p for p in conn_a._check_list if p.local_candidate.type == "host"],
+                    pairs,
+                )
+
+                await conn_a.close()
+                await conn_b.close()
+
+    @asynctest
+    async def test_connect_trickle_local_candidates(self) -> None:
+        with hold_server_reflexive_candidates() as (querying, proceed):
+            trickled: list[Candidate] = []
+            conn_a = ice.Connection(
+                ice_controlling=True,
+                stun_server=("1.2.3.4", 3478),
+                on_local_candidate=trickled.append,
+            )
+            conn_b = ice.Connection(ice_controlling=False)
+            await conn_b.gather_candidates()
+            for candidate in conn_b.local_candidates:
+                await conn_a.add_remote_candidate(candidate)
+            await conn_a.add_remote_candidate(None)
+            conn_a.remote_username = conn_b.local_username
+            conn_a.remote_password = conn_b.local_password
+            conn_b.remote_username = conn_a.local_username
+            conn_b.remote_password = conn_a.local_password
+
+            # connect() can only be called once gathering has started running.
+            gather_task = asyncio.create_task(conn_a.gather_candidates())
+            with self.assertRaises(ConnectionError):
+                await conn_a.connect()
+
+            # Connect with the host candidates trickled while gathering continues.
+            await querying.wait()
+            self.assertEqual(trickled, conn_a.local_candidates)
+            for candidate in trickled:
+                await conn_b.add_remote_candidate(candidate)
+            await asyncio.gather(conn_a.connect(), conn_b.connect())
+            self.assertFalse(gather_task.done())
+
+            proceed.set()
+            await gather_task
+            await conn_a.close()
+            await conn_b.close()
+
+    @asynctest
+    async def test_connect_trickle_relay_after_connect(self) -> None:
+        async with run_turn_server(users={"foo": "bar"}) as turn_server:
+            with hold_relayed_candidates() as (allocating, proceed):
+                trickled: list[Candidate] = []
+                paired_when_trickled: list[bool] = []
+
+                def on_local_candidate(candidate: Candidate) -> None:
+                    trickled.append(candidate)
+                    paired_when_trickled.append(
+                        any(p.local_candidate == candidate for p in conn_a._check_list)
+                    )
+
+                conn_a = ice.Connection(
+                    ice_controlling=True,
+                    turn_server=turn_server.udp_address,
+                    turn_username="foo",
+                    turn_password="bar",
+                    transport_policy=TransportPolicy.RELAY,
+                    on_local_candidate=on_local_candidate,
+                )
+                conn_b = ice.Connection(ice_controlling=False)
+                await conn_b.gather_candidates()
+                for candidate in conn_b.local_candidates:
+                    await conn_a.add_remote_candidate(candidate)
+                await conn_a.add_remote_candidate(None)
+                conn_a.remote_username = conn_b.local_username
+                conn_a.remote_password = conn_b.local_password
+                conn_b.remote_username = conn_a.local_username
+                conn_b.remote_password = conn_a.local_password
+
+                # Connecting starts before connection A has any candidate.
+                gather_task = asyncio.create_task(conn_a.gather_candidates())
+                await allocating.wait()
+                connect_task = asyncio.create_task(conn_a.connect())
+                await asyncio.sleep(0.1)
+                self.assertFalse(connect_task.done())
+                self.assertEqual(conn_a._check_list, [])
+
+                # The relayed candidate is paired once it has been trickled.
+                proceed.set()
+                await gather_task
+                self.assertCandidateTypes(conn_a, {"relay"})
+                self.assertEqual(paired_when_trickled, [False])
+                for candidate in trickled:
+                    await conn_b.add_remote_candidate(candidate)
+                await conn_b.add_remote_candidate(None)
+                await asyncio.gather(connect_task, conn_b.connect())
+                self.assertEqual(conn_a._nominated[1].local_candidate.type, "relay")
+
+                await conn_a.close()
+                await conn_b.close()
 
     @asynctest
     async def test_connect_trickle_prunes_component(self) -> None:
@@ -2712,6 +2945,67 @@ class IceConnectionTest(unittest.TestCase):
         )
         self.assertEqual(len(conn_a.remote_candidates), 0)
         self.assertEqual(conn_a._remote_candidates_end, False)
+
+    @asynctest
+    async def test_gather_candidates_closed(self) -> None:
+        async with run_turn_server(users={"foo": "bar"}) as turn_server:
+            with hold_relayed_candidates() as (allocating, proceed):
+                trickled: list[Candidate] = []
+                conn = ice.Connection(
+                    ice_controlling=True,
+                    turn_server=turn_server.udp_address,
+                    turn_username="foo",
+                    turn_password="bar",
+                    on_local_candidate=trickled.append,
+                )
+                gather_task = asyncio.create_task(conn.gather_candidates())
+                await allocating.wait()
+                await conn.close()
+
+                # The relayed candidate obtained after close() is not announced.
+                proceed.set()
+                await gather_task
+                self.assertCandidateTypes(conn, set())
+                self.assertEqual({c.type for c in trickled}, {"host"})
+
+                # close() has already run and leaves this relay open (#173).
+                for protocol in conn._protocols:
+                    await protocol.close()
+
+    @asynctest
+    async def test_gather_candidates_on_local_candidate(self) -> None:
+        async with run_turn_server(users={"foo": "bar"}) as turn_server:
+            trickled: list[Candidate] = []
+            conn = ice.Connection(
+                ice_controlling=True,
+                stun_server=turn_server.udp_address,
+                turn_server=turn_server.udp_address,
+                turn_username="foo",
+                turn_password="bar",
+                on_local_candidate=trickled.append,
+            )
+            await conn.gather_candidates()
+            self.assertCandidateTypes(conn, {"host", "relay", "srflx"})
+            self.assertEqual(trickled, conn.local_candidates)
+            await conn.close()
+
+    @asynctest
+    async def test_gather_candidates_on_local_candidate_error(self) -> None:
+        def on_local_candidate(candidate: Candidate) -> None:
+            raise ValueError("callback failed")
+
+        conn = ice.Connection(
+            ice_controlling=True, on_local_candidate=on_local_candidate
+        )
+        with self.assertRaises(ValueError):
+            await conn.gather_candidates()
+        self.assertTrue(conn._local_candidates_end)
+
+        # The socket of the candidate is released on close.
+        protocols = conn._protocols[:]
+        self.assertEqual(len(protocols), 1)
+        await conn.close()
+        self.assertTrue(protocols[0].transport.is_closing())
 
     @mock.patch("asyncio.base_events.BaseEventLoop.create_datagram_endpoint")
     @asynctest
